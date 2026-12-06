@@ -2,7 +2,8 @@
 
 Personal Neovim config (a kickstart.nvim fork). No build or dev server: verify by opening Neovim
 (`:checkhealth`, `:Lazy`, `:ConformInfo`, `:Mason`), with `nvim --headless +qa`, or with
-`nvim --headless -l tests/foldtext_check.lua` for the fold text.
+`nvim --headless -l tests/foldtext_check.lua` and `nvim --headless -l tests/fold_summary_check.lua`
+for the fold text.
 
 ## Layout
 
@@ -11,8 +12,11 @@ Personal Neovim config (a kickstart.nvim fork). No build or dev server: verify b
 - `lua/custom/plugins/*.lua`: own plugin specs, auto-imported by `{ import = 'custom.plugins' }`; a
   new file needs no registration. Each returns a `LazySpec` (`---@module 'lazy'`).
 - `lua/custom/foldtext.lua`: 'foldtext' implementation, called from `init.lua`.
-- `tests/foldtext_check.lua`: headless checks for the fold summary; run it from the config directory,
-  it needs the `rust`, `lua` and `json` tree-sitter parsers.
+- `tests/foldtext_check.lua`: headless checks for the fold summary through the foldexpr; run it from
+  the config directory, it needs the `rust`, `lua` and `json` tree-sitter parsers.
+- `tests/fold_summary_check.lua`: table-driven unit checks for `fold_summary` (exposed on the module
+  for this), including multi-line signatures, `};` suffixes and a closer followed by a comment; needs
+  no parser.
 - `lua/kickstart/plugins/*.lua`: kickstart leftovers, loaded only by an explicit
   `require 'kickstart.plugins.<name>'`. `gitsigns.lua` is loaded: it adds the `h*` hunk keymaps on
   top of the base gitsigns spec (signs) in `init.lua`; lazy.nvim merges both `opts`.
@@ -25,8 +29,12 @@ Personal Neovim config (a kickstart.nvim fork). No build or dev server: verify b
 - 'foldtext' returns a chunk list (Neovim 0.10+), so the first line keeps its tree-sitter colors and
   only the `{...}` summary uses `Comment`; a plain string would draw the whole line with one group.
 - `syntax_chunks()` reads the highlighter itself (`@capture.lang`, `metadata.priority`, conceal,
-  injections) and the LSP tokens through `vim.lsp.semantic_tokens.get_at_pos()`, because the semantic
-  token extmarks are skipped on folded lines.
+  injections) and the LSP tokens from the semantic-token cache, because the token extmarks are skipped
+  on folded lines. `collect_captures` and `collect_tokens` only produce intervals; `sweep` turns them
+  into chunks.
+- The LSP token list is reached through `vim.lsp.semantic_tokens.__STHighlighter`, which upstream marks
+  private: `get_at_pos()` answers for a single column, so scanning a fold's first line would cost one
+  lookup per column. `tokens_covering_by_probe()` keeps the public-API fallback if that field goes away.
 - A chunk cannot stack groups, so each segment merges the groups active over it by priority (tree-sitter
   100, semantic token 125/126/127) into a cached `FoldTextN` group. Merging instead of replacing keeps
   attributes the upper group leaves unset (e.g. the tree-sitter color under an empty `@lsp.type.*`).
@@ -35,10 +43,15 @@ Personal Neovim config (a kickstart.nvim fork). No build or dev server: verify b
   `}` reads `fn login(...){...}`, all in `Comment`. The closer comes from the first line's opener, not
   from `v:foldend` (a tree-sitter fold may end on a body line with no punctuation); multi-line
   signatures get `(...){...}`. Keep this behavior.
-- `fold_text` memoizes chunks per buffer, fold range and 'changedtick' in `fold_text_cache`, because
-  'foldtext' runs on every redraw; the cache is cleared on `ColorScheme`, dropped per buffer on
-  `BufWipeout`, and on `LspTokenUpdate` only for folds whose first line is covered by the token
-  (the fold text only reads the first line; the event fires once per token as tokens are drawn).
+- `fold_text` memoizes chunks per buffer and fold range in `fold_text_cache`, because 'foldtext' runs on
+  every redraw. The shortcut is 'changedtick'; on a changed tick the entry is only rebuilt when the
+  first or last line differs, since those are the only lines the fold text reads, so typing inside a
+  fold costs two `nvim_buf_get_lines` instead of a full parse. The cache is cleared on `ColorScheme`,
+  per buffer on `BufWipeout`, and reset past `MAX_CACHED_FOLDS` because fold ranges shift as lines are
+  edited.
+- `LspTokenUpdate` fires once per drawn token, so the cache keeps `by_row` (fold key per first line) and
+  drops only the folds whose first line the token covers; scanning every fold per token was O(folds ×
+  tokens).
 - No fold plugin: `<leader>z` is `za`, `<leader>Z`/`<leader>O` are `zM`/`zR`.
 
 ## OpenCode
@@ -83,12 +96,21 @@ Personal Neovim config (a kickstart.nvim fork). No build or dev server: verify b
   the same fixed-width, vertically-growing input.
 - Permission scope is per project: several projects can share one OpenCode daemon, so `opencode.lua`
   ignores requests whose session does not belong to Neovim's cwd (and edits whose file is outside it),
-  and skips requests that are already replied (`is_pending`). The same `with_our_session` filter gates
-  the `permission.replied` and `session.status` User events, so another project's events do not close
-  the dialog or trigger a `checktime` sweep. Edit previews are tracked per request
-  id (`edit_previews`) and closed on `permission.replied`, so concurrent edits close correctly.
+  and skips requests that are already replied (`is_pending`). `is_our_session` caches the sessions it
+  has seen in this project (a session never changes directory), so a daemon event no longer costs a
+  session list request, and `edits.diff` runs the session and pending checks concurrently. The same
+  `with_our_session` filter gates the `permission.replied` and `session.status` User events, so another
+  project's events do not close the dialog or trigger a `checktime` sweep. Edit previews are tracked
+  per request id (`edit_previews`, as `{ buf, win, resolve }`) and closed on `permission.replied`,
+  settling the deferred reply with nil so the plugin handler completes instead of staying pending;
+  concurrent edits close correctly.
   `server:permit` is patched to ignore a nil decision, because the plugin's generic handler replies
   unconditionally after `request()` resolves and would otherwise POST `{}` (400 "Missing key decision").
+- The permission dialog is stateful (`permission_ui`, one `PermissionUi` per shown request): the
+  picker and dialog are closed together, a reply only settles the request it belongs to, and a newer
+  request dismisses the older one (resolving it with nil so no stale decision is sent; it stays
+  answerable from the TUI). Resources are wrapped by display width, never splitting a multibyte
+  character (`bytes_for_width`).
 - OpenCode v2 can miss file events for agent tool writes, so `opencode.lua` runs `checktime` after
   `permission.replied` (500 ms) and on `session.status` idle. `autoread` is set explicitly.
 
